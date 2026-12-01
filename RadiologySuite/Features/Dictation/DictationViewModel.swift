@@ -274,13 +274,19 @@ final class DictationViewModel: ObservableObject {
                 templateHeadings: templateHeadings,
                 templateName: templateName
             )
+            let normalizedFilled = Dictionary(
+                filled.map { ($0.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), $0.value) },
+                uniquingKeysWith: { first, _ in first }
+            )
             for i in 0..<report.sections.count {
-                let heading = report.sections[i].heading
-                if let content = filled[heading], !content.isEmpty {
+                let headingKey = report.sections[i].heading.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if let content = normalizedFilled[headingKey],
+                   !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     report.sections[i].text = content
                     report.sections[i].isAIPolished = true
                 }
             }
+            report.updatedAt = Date()
         } catch {
             print("AI template fill failed: \(error)")
         }

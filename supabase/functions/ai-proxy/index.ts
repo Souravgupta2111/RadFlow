@@ -15,15 +15,15 @@ serve(async (req) => {
     const requestData = await req.json()
     
     // Retrieve the OpenRouter API key from Supabase Secrets
-    // Set this using: supabase secrets set OPENROUTER_API_KEY=b5aad09a7997744b8827d14fb5b6a77e1be3e701545bf2d1b031656efed720bc
-    const apiKey = Deno.env.get('OPENROUTER_API_KEY')
+    // Set this using: supabase secrets set OPENROUTER_API_KEY=<your-openrouter-api-key>
+    const apiKey = Deno.env.get('OPENROUTER_API_KEY')?.trim()
     
     if (!apiKey) {
       throw new Error("Missing OPENROUTER_API_KEY secret")
     }
     
-    // Override the model to the one requested by the user
-    requestData.model = "deepseek/deepseek-v4-flash-latest"
+    // Route requests to OpenRouter's Gemini 2.5 Flash model
+    requestData.model = "google/gemini-2.5-flash"
 
     // Forward the request to OpenRouter
     const openRouterResponse = await fetch('https://openrouter.ai/api/v1/chat/completions', {
@@ -37,9 +37,10 @@ serve(async (req) => {
       body: JSON.stringify(requestData)
     })
 
-    // If streaming, return the readable stream directly
-    if (requestData.stream) {
+    // If streaming and upstream succeeded, return the readable stream directly
+    if (requestData.stream && openRouterResponse.ok) {
       return new Response(openRouterResponse.body, {
+        status: openRouterResponse.status,
         headers: {
           ...corsHeaders,
           'Content-Type': 'text/event-stream',
@@ -47,10 +48,17 @@ serve(async (req) => {
       })
     }
 
-    // Otherwise, parse and return the JSON
-    const data = await openRouterResponse.json()
+    // Otherwise, parse and return the JSON while preserving OpenRouter status
+    const rawBody = await openRouterResponse.text()
+    let data: unknown
+    try {
+      data = JSON.parse(rawBody)
+    } catch {
+      data = { error: { message: rawBody || `OpenRouter error (${openRouterResponse.status})` } }
+    }
     
     return new Response(JSON.stringify(data), {
+      status: openRouterResponse.status,
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     })
 

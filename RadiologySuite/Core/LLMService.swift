@@ -33,7 +33,7 @@ final class OpenAICompatibleService: LLMService {
 
     init(endpoint: URL = URL(string: "\(SupabaseConfig.projectURL)/functions/v1/ai-proxy")!,
          accessToken: String? = nil,
-         modelID: String = "gpt-4o-mini") {
+         modelID: String = "google/gemini-2.5-flash") {
         self.endpoint = endpoint
         self.accessToken = accessToken
         self.modelID = modelID
@@ -223,25 +223,60 @@ final class OpenAICompatibleService: LLMService {
         let headers = accessToken != nil ? SupabaseConfig.authHeaders(accessToken: accessToken!) : SupabaseConfig.baseHeaders
         req.allHTTPHeaderFields = headers
         
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "model": modelID,
             "messages": [
                 ["role": "system", "content": system],
                 ["role": "user", "content": user]
             ],
-            "response_format": json ? ["type": "json_object"] : ["type": "text"],
             "temperature": 0.2
         ]
+        if json {
+            payload["response_format"] = ["type": "json_object"]
+        }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        let (data, _) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await URLSession.shared.data(for: req)
+
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let message = Self.extractErrorMessage(from: data) ?? "AI proxy returned HTTP \(http.statusCode)"
+            throw NSError(domain: "LLMService", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: message])
+        }
+
+        if let apiError = Self.extractErrorMessage(from: data) {
+            throw NSError(domain: "LLMService", code: -1, userInfo: [NSLocalizedDescriptionKey: apiError])
+        }
+
         let decoded = try JSONDecoder().decode(ChatResponse.self, from: data)
         return decoded.choices.first?.message.content ?? ""
     }
 
+    private static func extractErrorMessage(from data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (raw?.isEmpty == false) ? raw : nil
+        }
+        if let errDict = obj["error"] as? [String: Any], let msg = errDict["message"] as? String {
+            return msg
+        }
+        if let errStr = obj["error"] as? String {
+            return errStr
+        }
+        if let msg = obj["message"] as? String, obj["choices"] == nil {
+            return msg
+        }
+        return nil
+    }
+
     private func cleanJSON(_ string: String) -> String {
-        string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = string.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "```json", with: "")
             .replacingOccurrences(of: "```", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let start = stripped.firstIndex(of: "{"),
+           let end = stripped.lastIndex(of: "}") {
+            return String(stripped[start...end])
+        }
+        return stripped
     }
 
     func analyzeAndGenerateSummary(reportText: String, modality: String, language: String) async throws -> CoPilotAnalysis {
@@ -289,10 +324,25 @@ final class OpenAICompatibleService: LLMService {
         let raw = try await chat(system: systemPrompt, user: speech, json: true)
 
         guard let data = cleanJSON(raw).data(using: .utf8),
-              let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
+              let rawDict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return [:]
         }
-        return decoded
+
+        var result: [String: String] = [:]
+        for (key, value) in rawDict {
+            if value is NSNull { continue }
+            if let str = value as? String {
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { result[key] = trimmed }
+            } else if let arr = value as? [Any] {
+                let joined = arr.compactMap { $0 as? String }.joined(separator: "\n")
+                if !joined.isEmpty { result[key] = joined }
+            } else {
+                let text = String(describing: value).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { result[key] = text }
+            }
+        }
+        return result
     }
 }
 
@@ -357,14 +407,10 @@ final class MockLLMService: LLMService {
 }
 
 enum LLMProvider {
+    static let openRouterModelID = "google/gemini-2.5-flash"
+
     static var service: LLMService {
-        if UserDefaults.standard.bool(forKey: "dictation.useMedASR") {
-            if let key = try? KeychainService.load(key: "llm.apiKey"), !key.isEmpty {
-                return MedGemmaService(apiKey: key)
-            }
-        } 
-        
         let token = try? KeychainService.load(key: "supabase.accessToken")
-        return OpenAICompatibleService(accessToken: token, modelID: UserDefaults.standard.string(forKey: "llm.model") ?? "gpt-4o-mini")
+        return OpenAICompatibleService(accessToken: token, modelID: openRouterModelID)
     }
 }

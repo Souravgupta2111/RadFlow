@@ -403,11 +403,16 @@ struct ReportBuilderView: View {
 
                 await MainActor.run {
                     for (headingKey, textValue) in filled {
-                        if let idx = report.sections.firstIndex(where: { $0.heading.lowercased() == headingKey.lowercased() }) {
-                            report.sections[idx].text = textValue
+                        let cleanedKey = headingKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let cleanedValue = textValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !cleanedValue.isEmpty else { continue }
+                        if let idx = report.sections.firstIndex(where: { $0.heading.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == cleanedKey }) {
+                            report.sections[idx].text = cleanedValue
                             report.sections[idx].isAIPolished = true
                         }
                     }
+                    report.updatedAt = Date()
+                    try? context.save()
                     isAutoFilling = false
                     DS.haptic(.medium)
                 }
