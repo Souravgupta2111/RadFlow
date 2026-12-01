@@ -10,7 +10,7 @@ import Foundation
 /// Safe for repeated start/stop (pause/resume). Never crashes with
 /// "required condition is false: nullptr == Tap()" because the engine is
 /// fully reset and the tap is removed before every new start.
-final class AudioCapture: ObservableObject {
+final class AudioCapture: ObservableObject, @unchecked Sendable {
 
     // MARK: - Public callbacks
     var onSamples:      (([Float]) -> Void)?
@@ -28,6 +28,7 @@ final class AudioCapture: ObservableObject {
 
     private let targetSampleRate: Double = 16_000
     private var nativeRate: Double = 44_100  // updated on start
+    private let sessionQueue = DispatchQueue(label: "radflow.audio.capture", qos: .userInitiated)
 
     init() {
         NotificationCenter.default.addObserver(
@@ -44,7 +45,38 @@ final class AudioCapture: ObservableObject {
 
     // MARK: - Start
 
+    /// Starts audio capture asynchronously on a background queue so
+    /// `AVAudioSession.setActive(true)` never blocks the main thread.
+    func startAsync() async throws {
+        try await withCheckedThrowingContinuation { cont in
+            sessionQueue.async { [weak self] in
+                guard let self else {
+                    cont.resume()
+                    return
+                }
+                do {
+                    try self.start()
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     func start() throws {
+        do {
+            try startWithSession(preferMeasurement: true)
+        } catch {
+            // CoreAudio in iOS Simulator can fail transiently right as the permission
+            // sheet dismisses or when duplex/measurement routes fail; reset and retry.
+            stop()
+            try? AVAudioSession.sharedInstance().setActive(false)
+            try startWithSession(preferMeasurement: false)
+        }
+    }
+
+    private func startWithSession(preferMeasurement: Bool) throws {
         // Always start from a clean engine to avoid the double-tap crash.
         // AVAudioEngine is cheap to recreate; this is the Apple-recommended
         // pattern for stop/restart scenarios in audio session interruption docs.
@@ -52,20 +84,20 @@ final class AudioCapture: ObservableObject {
         tapInstalled = false
 
         let session = AVAudioSession.sharedInstance()
-        // Only change category if needed — avoid unnecessary reconfiguration
-        let currentCategory = session.category
-        if currentCategory != .playAndRecord {
-            try session.setCategory(.playAndRecord,
-                                    mode: .measurement,
-                                    options: [.defaultToSpeaker, AVAudioSession.CategoryOptions.allowBluetooth])
-        }
+        try configureSession(session, preferMeasurement: preferMeasurement)
         try session.setActive(true)
 
-        let input        = engine.inputNode
-        let nativeFormat = input.outputFormat(forBus: 0)
-        nativeRate       = nativeFormat.sampleRate   // 44100 or 48000 depending on device
+        let input = engine.inputNode
+        let outputFmt = input.outputFormat(forBus: 0)
+        let inputFmt = input.inputFormat(forBus: 0)
+        let tapFormat: AVAudioFormat? = {
+            if outputFmt.channelCount > 0 && outputFmt.sampleRate > 0 { return outputFmt }
+            if inputFmt.channelCount > 0 && inputFmt.sampleRate > 0 { return inputFmt }
+            return nil
+        }()
+        nativeRate = tapFormat?.sampleRate ?? (session.sampleRate > 0 ? session.sampleRate : 44_100)
 
-        input.installTap(onBus: 0, bufferSize: 4096, format: nativeFormat) { [weak self] buffer, _ in
+        input.installTap(onBus: 0, bufferSize: 4096, format: tapFormat) { [weak self] buffer, _ in
             guard let self else { return }
 
             // Forward raw buffer to Apple ASR
@@ -86,12 +118,13 @@ final class AudioCapture: ObservableObject {
             DispatchQueue.main.async { self.levelHandler?(min(rms * 12, 1.0)) }
 
             // Resample to 16 kHz for MedASR
+            let inputRate = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : self.nativeRate
             let resampled: [Float]
-            if abs(self.nativeRate - self.targetSampleRate) < 1 {
+            if abs(inputRate - self.targetSampleRate) < 1 {
                 resampled = native
             } else {
                 resampled = Self.resample(native,
-                                         fromRate: self.nativeRate,
+                                         fromRate: inputRate,
                                          toRate:   self.targetSampleRate)
             }
             self.onSamples?(resampled)
@@ -100,6 +133,32 @@ final class AudioCapture: ObservableObject {
 
         engine.prepare()
         try engine.start()
+    }
+
+    /// Configures AVAudioSession for input capture without forcing duplex speaker I/O
+    /// when not needed (which fails with kAudioHardwareUnspecifiedError in some Simulator setups).
+    private func configureSession(_ session: AVAudioSession, preferMeasurement: Bool) throws {
+        let attempts: [(AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions)] = preferMeasurement
+            ? [
+                (.record, .measurement, []),
+                (.record, .default, []),
+                (.playAndRecord, .default, [.defaultToSpeaker])
+            ]
+            : [
+                (.record, .default, []),
+                (.playAndRecord, .default, [.defaultToSpeaker])
+            ]
+
+        var lastError: Error?
+        for (category, mode, options) in attempts {
+            do {
+                try session.setCategory(category, mode: mode, options: options)
+                return
+            } catch {
+                lastError = error
+            }
+        }
+        if let lastError { throw lastError }
     }
 
     // MARK: - Stop (pause-safe — does NOT deactivate the audio session)
@@ -118,8 +177,10 @@ final class AudioCapture: ObservableObject {
 
     func deactivate() {
         stop()
-        try? AVAudioSession.sharedInstance().setActive(false,
-                                                       options: .notifyOthersOnDeactivation)
+        sessionQueue.async {
+            try? AVAudioSession.sharedInstance().setActive(false,
+                                                           options: .notifyOthersOnDeactivation)
+        }
     }
 
     // MARK: - Resample (linear interpolation, good enough for speech)

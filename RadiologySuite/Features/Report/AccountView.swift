@@ -163,6 +163,14 @@ struct AccountView: View {
                 ProgressView()
                     .frame(maxWidth: .infinity)
             }
+
+            #if targetEnvironment(simulator)
+            Text("Apple ID Sign-In uses hardware attestation that often fails on iOS Simulator. Use a physical device to test Sign in with Apple.")
+                .font(.system(size: 12))
+                .foregroundStyle(DS.subAdaptive)
+                .multilineTextAlignment(.center)
+                .padding(.top, 4)
+            #endif
         }
     }
 }

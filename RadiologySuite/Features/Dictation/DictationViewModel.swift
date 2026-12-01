@@ -48,6 +48,14 @@ final class DictationViewModel: ObservableObject {
                 self.transcript = self.frozen
             }
         }
+        appleEngine.onError = { [weak self] msg in
+            Task { @MainActor in
+                guard let self, self.isRecording else { return }
+                self.pause()
+                self.isRecording = false
+                self.errorMessage = "Speech recognition error: \(msg). You can still type or paste dictation below."
+            }
+        }
 
         medasr.onPartial = { [weak self] text in
             Task { @MainActor in
@@ -98,39 +106,54 @@ final class DictationViewModel: ObservableObject {
             }
             guard generation == self.sessionGeneration else { return }
 
-            let micOK = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-                AVAudioSession.sharedInstance().requestRecordPermission { cont.resume(returning: $0) }
+            let micOK: Bool
+            if #available(iOS 17.0, *) {
+                micOK = await AVAudioApplication.requestRecordPermission()
+            } else {
+                micOK = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                    AVAudioSession.sharedInstance().requestRecordPermission { cont.resume(returning: $0) }
+                }
             }
             guard generation == self.sessionGeneration else { return }
             if !micOK {
-                errorMessage = "Microphone permission is required for dictation."
+                errorMessage = "Microphone permission is required for dictation. Enable it in Settings."
                 return
             }
 
-            let appleFallback = !userPrefersMedASR || !medasr.isLoaded
+            #if targetEnvironment(simulator)
+            let canUseMedASR = false
+            #else
+            let canUseMedASR = userPrefersMedASR && medasr.isLoaded
+            #endif
+            let appleFallback = !canUseMedASR
             if appleFallback {
                 let speechOK = await AppleStreamingEngine.requestAuthorization()
                 guard generation == self.sessionGeneration else { return }
                 if !speechOK {
-                    errorMessage = "Speech recognition permission is required until MedASR finishes loading."
+                    errorMessage = "Speech recognition permission is required for dictation."
                     return
                 }
             }
 
             do {
-                audio.onSamples = userPrefersMedASR ? { [weak self] samples in
-                    self?.medasr.ingest(samples: samples)
+                audio.onSamples = canUseMedASR ? { [weak medasr = self.medasr] samples in
+                    medasr?.ingest(samples: samples)
                 } : nil
-                audio.onPCMBuffer = appleFallback ? { [weak self] buffer in
-                    (self?.appleEngine as? AppleStreamingEngine)?.ingest(buffer: buffer)
+                audio.onPCMBuffer = appleFallback ? { [weak apple = self.appleEngine] buffer in
+                    apple?.ingest(buffer: buffer)
                 } : nil
                 if appleFallback {
                     try appleEngine.start()
                 }
-                try audio.start()
+                try await audio.startAsync()
+                guard generation == self.sessionGeneration else {
+                    appleEngine.stop()
+                    audio.stop()
+                    return
+                }
                 isRecording = true
                 isPaused    = false
-                if userPrefersMedASR && medasr.isLoaded {
+                if canUseMedASR {
                     useMedASR = true
                     engineName = "MedASR (on-device)"
                     try medasr.start()
@@ -139,7 +162,18 @@ final class DictationViewModel: ObservableObject {
                     engineName = "Apple on-device"
                 }
             } catch {
-                errorMessage = "Could not start recording. Check microphone permissions."
+                appleEngine.stop()
+                audio.stop()
+                audio.onSamples = nil
+                audio.onPCMBuffer = nil
+                isRecording = false
+                isPaused = true
+                let nsErr = error as NSError
+                if nsErr.code == 2003329396 {
+                    errorMessage = "Simulator audio hardware failed to start (CoreAudio 2003329396 — Mac speaker driver error). Check Simulator > I/O > Audio Output or run on a real iPhone. You can still type or paste dictation below."
+                } else {
+                    errorMessage = "Could not start recording: \(error.localizedDescription)"
+                }
                 return
             }
         }
@@ -274,17 +308,20 @@ final class DictationViewModel: ObservableObject {
                 templateHeadings: templateHeadings,
                 templateName: templateName
             )
-            let normalizedFilled = Dictionary(
-                filled.map { ($0.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), $0.value) },
-                uniquingKeysWith: { first, _ in first }
-            )
+            var matchedAnyOther = false
+            var matchedFirst = false
             for i in 0..<report.sections.count {
-                let headingKey = report.sections[i].heading.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if let content = normalizedFilled[headingKey],
-                   !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let content = SectionHeadingMatcher.value(for: report.sections[i].heading, in: filled) {
                     report.sections[i].text = content
                     report.sections[i].isAIPolished = true
+                    if i == 0 { matchedFirst = true } else { matchedAnyOther = true }
                 }
+            }
+            // If parseSections dumped raw unsegregated speech into section 0 and AI populated
+            // later sections without a dedicated summary, clear the raw dump from section 0.
+            if !matchedFirst, matchedAnyOther, !report.sections.isEmpty,
+               report.sections[0].text.trimmingCharacters(in: .whitespacesAndNewlines) == rawSpeech {
+                report.sections[0].text = ""
             }
             report.updatedAt = Date()
         } catch {

@@ -402,13 +402,10 @@ struct ReportBuilderView: View {
                 )
 
                 await MainActor.run {
-                    for (headingKey, textValue) in filled {
-                        let cleanedKey = headingKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        let cleanedValue = textValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !cleanedValue.isEmpty else { continue }
-                        if let idx = report.sections.firstIndex(where: { $0.heading.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == cleanedKey }) {
-                            report.sections[idx].text = cleanedValue
-                            report.sections[idx].isAIPolished = true
+                    for i in 0..<report.sections.count {
+                        if let content = SectionHeadingMatcher.value(for: report.sections[i].heading, in: filled) {
+                            report.sections[i].text = content
+                            report.sections[i].isAIPolished = true
                         }
                     }
                     report.updatedAt = Date()

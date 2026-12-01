@@ -33,7 +33,7 @@ final class OpenAICompatibleService: LLMService {
 
     init(endpoint: URL = URL(string: "\(SupabaseConfig.projectURL)/functions/v1/ai-proxy")!,
          accessToken: String? = nil,
-         modelID: String = "google/gemini-2.5-flash") {
+         modelID: String = "~deepseek/deepseek-flash-latest") {
         self.endpoint = endpoint
         self.accessToken = accessToken
         self.modelID = modelID
@@ -157,7 +157,7 @@ final class OpenAICompatibleService: LLMService {
         req.allHTTPHeaderFields = headers
         
         let payload: [String: Any] = [
-            "model": "gpt-4o",
+            "model": modelID,
             "messages": [
                 ["role": "system", "content": "You are a radiology decision-support assistant. Given the report (and image if provided), list up to 5 differential diagnoses. Return a strict JSON array of objects with keys: 'finding', 'confidence' (high/medium/low), 'basis'."],
                 ["role": "user", "content": content]
@@ -268,7 +268,12 @@ final class OpenAICompatibleService: LLMService {
     }
 
     private func cleanJSON(_ string: String) -> String {
-        let stripped = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withoutThinking = string.replacingOccurrences(
+            of: #"<think>[\s\S]*?</think>"#,
+            with: "",
+            options: .regularExpression
+        )
+        let stripped = withoutThinking.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "```json", with: "")
             .replacingOccurrences(of: "```", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -313,9 +318,9 @@ final class OpenAICompatibleService: LLMService {
         The template contains ONLY these exact section headings:
         \(headingsList)
 
-        Task: Route the dictated clinical facts into the matching headings.
+        Task: Segregate and distribute the dictated clinical facts across ALL matching headings above (summary/diagnosis, findings, medications/precautions, advised/pending tests, follow-up, etc.). Do NOT dump everything into the first section.
         Rules:
-        - Return a strict JSON object whose keys are ONLY the exact headings listed above.
+        - Return a strict JSON object whose keys are the exact headings listed above.
         - Do NOT invent or add any extra headings or keys.
         - If a heading was not mentioned in the dictation, set its value to an empty string "".
         - Values must be plain clinical text only (no markdown, no bullets, no headers).
@@ -406,8 +411,42 @@ final class MockLLMService: LLMService {
     }
 }
 
+enum SectionHeadingMatcher {
+    /// Looks up filled content for a template section heading, falling back from exact
+    /// trimmed lowercase match to parenthetical-stripped base heading match (for slight
+    /// spelling variants in bilingual parentheses like `(दवाईयां...)` vs `(दवाइयां...)`).
+    static func value(for heading: String, in filled: [String: String]) -> String? {
+        let exactTarget = heading.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for (key, value) in filled {
+            let trimmedVal = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedVal.isEmpty else { continue }
+            if key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == exactTarget {
+                return trimmedVal
+            }
+        }
+
+        let baseTarget = stripParenthetical(exactTarget)
+        guard !baseTarget.isEmpty else { return nil }
+        for (key, value) in filled {
+            let trimmedVal = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedVal.isEmpty else { continue }
+            if stripParenthetical(key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) == baseTarget {
+                return trimmedVal
+            }
+        }
+        return nil
+    }
+
+    private static func stripParenthetical(_ heading: String) -> String {
+        if let idx = heading.firstIndex(of: "(") {
+            return String(heading[..<idx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return heading
+    }
+}
+
 enum LLMProvider {
-    static let openRouterModelID = "google/gemini-2.5-flash"
+    static let openRouterModelID = "~deepseek/deepseek-flash-latest"
 
     static var service: LLMService {
         let token = try? KeychainService.load(key: "supabase.accessToken")

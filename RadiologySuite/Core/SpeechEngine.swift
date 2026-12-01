@@ -28,6 +28,7 @@ protocol SpeechEngine: AnyObject {
 final class AppleStreamingEngine: SpeechEngine {
     var onPartial: ((String) -> Void)?
     var onFinal: ((TranscriptChunk) -> Void)?
+    var onError: ((String) -> Void)?
     private(set) var isRunning = false
 
     private var recognizer: SFSpeechRecognizer?
@@ -38,6 +39,7 @@ final class AppleStreamingEngine: SpeechEngine {
     private var taskEpoch = 0
     private var preferOnDevice = true
     private var lastPartialText = ""
+    private var consecutiveErrors = 0
 
     init() {
         contextualPhrases = Array(Self.loadRadLexTerms().prefix(25))
@@ -59,7 +61,7 @@ final class AppleStreamingEngine: SpeechEngine {
 
     func ingest(buffer: AVAudioPCMBuffer) {
         guard isRunning, wantsRunning else { return }
-        print("[AppleEngine] ingest (buffer.frameLength)"); request?.append(buffer)
+        request?.append(buffer)
     }
 
     func start() throws {
@@ -73,8 +75,13 @@ final class AppleStreamingEngine: SpeechEngine {
             throw AppError.speechUnavailable
         }
         wantsRunning = true
-        preferOnDevice = true
-        try beginTask(onDevice: true)
+        consecutiveErrors = 0
+        #if targetEnvironment(simulator)
+        preferOnDevice = false
+        #else
+        preferOnDevice = recognizer.supportsOnDeviceRecognition
+        #endif
+        try beginTask(onDevice: preferOnDevice)
     }
 
     private func beginTask(onDevice: Bool) throws {
@@ -109,8 +116,8 @@ final class AppleStreamingEngine: SpeechEngine {
                 }
 
                 self.lastPartialText = text
-print("[AppleEngine] partial result: \(text)")
                 if !text.isEmpty {
+                    self.consecutiveErrors = 0
                     self.onPartial?(text)
                 }
                 if result.isFinal {
@@ -128,14 +135,14 @@ print("[AppleEngine] partial result: \(text)")
             }
 
             guard let error else { return }
-print("[AppleEngine] Error: \(error)")
+            print("[AppleEngine] Error (onDevice=\(onDevice)): \(error)")
             guard self.wantsRunning else {
                 self.isRunning = false
                 return
             }
 
             let ns = error as NSError
-            // 216/209: cancelled (we stopped). 203: no speech. 1110: on-device unavailable.
+            // 216/209: cancelled (we stopped).
             if ns.code == 216 || ns.code == 209 { return }
             
             if !self.lastPartialText.isEmpty {
@@ -146,7 +153,23 @@ print("[AppleEngine] Error: \(error)")
             self.task = nil
             self.request = nil
 
-            let tryOffDevice = onDevice && (ns.code == 1110 || ns.code == 1700 || ns.code == 301 || ns.code == 201)
+            // Any non-silence failure while using on-device recognition (including kLSRErrorDomain 300 on Simulator)
+            // should immediately fall back to network-assisted Apple speech recognition.
+            let tryOffDevice = onDevice && ns.code != 203
+            if !tryOffDevice && ns.code != 203 {
+                self.consecutiveErrors += 1
+                if self.consecutiveErrors >= 4 {
+                    self.wantsRunning = false
+                    self.isRunning = false
+                    DispatchQueue.main.async {
+                        self.onError?(error.localizedDescription)
+                    }
+                    return
+                }
+            } else {
+                self.consecutiveErrors = 0
+            }
+
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                 guard let self, self.wantsRunning, epoch == self.taskEpoch else { return }
                 if tryOffDevice {
