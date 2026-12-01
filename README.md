@@ -81,21 +81,6 @@
 
 ---
 
-## Backend Setup (Supabase `ai-proxy`)
-
-Report structuring routes through `supabase/functions/ai-proxy/index.ts` so the OpenRouter API key never ships in the iOS binary.
-
-1. Set your OpenRouter secret in Supabase (`htqheofokgmpggzfwgbq` or your project ref in `RadiologySuite/Core/SupabaseConfig.swift`):
-   ```bash
-   supabase secrets set OPENROUTER_API_KEY="sk-or-v1-..." --project-ref <PROJECT_REF>
-   ```
-2. Deploy the Edge Function:
-   ```bash
-   supabase functions deploy ai-proxy --project-ref <PROJECT_REF>
-   ```
-
----
-
 ## Wireless Remote Desktop Companion
 
 To dictate from your iPhone directly into any cursor on your Mac, Windows PC, or Linux desktop:
